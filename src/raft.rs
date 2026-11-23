@@ -336,6 +336,23 @@ pub fn vote_resp_msg_type(t: MessageType) -> MessageType {
     }
 }
 
+/// Whether a lease holder's only shortfall against `cutoff` is an append
+/// already in flight to it, so asking it for its ack index is redundant
+/// (`Raft::ask_lease_holders_for_ack_index`). In `Replicate` state the entries
+/// in (`matched`, `next_idx`) have been sent and not yet acked, so
+/// `matched < cutoff < next_idx` means an append covering `cutoff` is on its
+/// way. `acked >= matched` means the grant has caught up with every ack the
+/// holder has sent, so that append's response is what raises it; a grant
+/// still below `matched` (just installed, or from a new incarnation) is asked
+/// as before, since no pending response would raise it. Probe and Snapshot
+/// holders are asked as before.
+fn append_in_flight_covers(pr: &Progress, acked: u64, cutoff: u64) -> bool {
+    pr.state == ProgressState::Replicate
+        && pr.matched < cutoff
+        && cutoff < pr.next_idx
+        && acked >= pr.matched
+}
+
 impl<T: Storage> Raft<T> {
     /// Creates a new raft for use on the node.
     #[allow(clippy::new_ret_no_self)]
@@ -1069,19 +1086,35 @@ impl<T: Storage> Raft<T> {
     /// Sends `MsgAskAckIndex` to the lease holders that are holding commit back
     /// (acked index below `cutoff`) and have not been pinged within
     /// `ACK_INDEX_ASK_INTERVAL_MICROS`. Called when the commit clamp bites.
+    ///
+    /// An ask whose answer can't help is marked redundant (`reject = true`,
+    /// read with `util::is_redundant_ack_ask`): an append covering `cutoff` is
+    /// in flight to the holder and its grant has caught up with everything it
+    /// has acked (`append_in_flight_covers`). The holder answers with an index
+    /// it has appended, after the responses to the appends it stepped first, so
+    /// that append's response reaches this leader no later and raises the grant
+    /// at least as far. The application may drop a marked ask instead of
+    /// sending it; TiKV and etcd do, after mirroring it to the switch in assist
+    /// mode.
     fn ask_lease_holders_for_ack_index(&mut self, cutoff: u64) {
         if self.read_only.option != ReadOnlyOption::GrantLeases {
             return;
         }
-        let ids = self
+        let prs = &self.prs;
+        let asks = self
+            .r
             .read_only
             .leader
             .granted_leases
-            .nodes_to_ask_for_ack(cutoff);
-        for id in ids {
+            .nodes_to_ask_for_ack(cutoff, |id, acked| {
+                prs.get(id)
+                    .is_some_and(|pr| append_in_flight_covers(pr, acked, cutoff))
+            });
+        for (id, redundant) in asks {
             let mut m = Message::default();
             m.set_msg_type(MessageType::MsgAskAckIndex);
             m.to = id;
+            m.reject = redundant;
             self.r.send(m, &mut self.msgs);
         }
     }
@@ -3459,6 +3492,9 @@ impl<T: Storage> Raft<T> {
                     );
                     return Ok(());
                 }
+                // `m.reject` (the leader's redundancy mark,
+                // `util::is_redundant_ack_ask`) is not read here: a marked ask
+                // that reaches a holder is answered like any other.
                 let self_id = self.id;
                 let mut resp = Message::default();
                 resp.set_msg_type(MessageType::MsgAskAckIndexResp);

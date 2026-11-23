@@ -12,5 +12,6 @@ mod test_raft_paper;
 mod test_raft_snap;
 mod test_raw_node;
 mod test_read_leases;
+mod test_redundant_ack_ask;
 mod test_self_lease;
 mod test_switch_hint;

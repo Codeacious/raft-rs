@@ -83,6 +83,22 @@ pub fn is_continuous_ents(msg: &Message, ents: &[Entry]) -> bool {
     true
 }
 
+/// Whether `m` is a `MsgAskAckIndex` the leader marked redundant: an append
+/// covering the ask's cutoff is already in flight to the holder, and the
+/// holder's grant has caught up with every ack it has sent. The holder's answer
+/// would reach the leader no earlier than that append's response, which raises
+/// its acked index at least as far (`Raft::ask_lease_holders_for_ack_index`).
+///
+/// The mark is `reject = true`, a field `MsgAskAckIndex` has no other use for.
+/// The application may drop a marked ask instead of sending it, after using it
+/// for anything else it does with asks (TiKV and etcd mirror asks to the
+/// switch in assist mode). Dropping one can't break safety, since asks only
+/// ever loosen the commit clamp. A holder that receives a marked ask answers it
+/// as usual.
+pub fn is_redundant_ack_ask(m: &Message) -> bool {
+    m.get_msg_type() == crate::eraftpb::MessageType::MsgAskAckIndex && m.reject
+}
+
 struct FormatKeyValueList {
     pub buffer: String,
 }

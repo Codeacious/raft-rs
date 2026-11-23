@@ -128,7 +128,8 @@ pub struct ReadIndexStatus {
 /// A time-bounded read lease granted by the leader to a follower so the follower
 /// can serve linearizable reads locally (`ReadOnlyOption::GrantLeases`).
 /// The first six fields form a fixed 48-byte big-endian wire format;
-/// `last_ack_asked` is an in-memory-only field and is never marshalled.
+/// `last_ack_asked` and `last_ack_ask_redundant` are in-memory only and are
+/// never marshalled.
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub struct ReadLease {
     /// Follower-minted lease id (high 32 bits = the minting `ReadOnly`'s
@@ -149,6 +150,10 @@ pub struct ReadLease {
     pub acked_index: u64,
     /// Leader-side rate limit for `MsgAskAckIndex`; in-memory only.
     pub(crate) last_ack_asked: u64,
+    /// Whether the ask stamped in `last_ack_asked` was marked redundant
+    /// (`util::is_redundant_ack_ask`). The application may have dropped it, so
+    /// it doesn't hold back an unmarked ask; in-memory only.
+    pub(crate) last_ack_ask_redundant: bool,
 }
 
 impl ReadLease {
@@ -176,6 +181,7 @@ impl ReadLease {
             duration: field(32),
             acked_index: field(40),
             last_ack_asked: 0,
+            last_ack_ask_redundant: false,
         }
     }
 }
@@ -263,6 +269,7 @@ impl ReadLeaseMap {
             duration,
             acked_index,
             last_ack_asked: 0,
+            last_ack_ask_redundant: false,
         };
         self.put(node_id, lease.clone());
         lease
@@ -298,22 +305,35 @@ impl ReadLeaseMap {
 
     /// Lease holders the leader should ping (`MsgAskAckIndex`) for a fresher
     /// acked index: those whose `acked_index` is below `cutoff` and that have not
-    /// been asked within `ACK_INDEX_ASK_INTERVAL_MICROS`. Stamps `last_ack_asked`
-    /// on each returned holder so a flurry of responses can't re-trigger an
-    /// immediate re-ask.
-    pub fn nodes_to_ask_for_ack(&mut self, cutoff: u64) -> Vec<u64> {
+    /// been asked within `ACK_INDEX_ASK_INTERVAL_MICROS`. Each comes back with
+    /// `redundant(id, acked_index)`, the mark its ask carries
+    /// (`util::is_redundant_ack_ask`). Stamps `last_ack_asked` on each returned
+    /// holder so a flurry of responses can't re-trigger an immediate re-ask. A
+    /// marked ask is stamped too, so an application that still uses it (assist
+    /// mirrors it to the switch) keeps today's rate, but an unmarked ask is due
+    /// at once after a marked one: a dropped ask never delays a needed one.
+    pub fn nodes_to_ask_for_ack(
+        &mut self,
+        cutoff: u64,
+        redundant: impl Fn(u64, u64) -> bool,
+    ) -> Vec<(u64, bool)> {
         self.cleanup_expired_leases();
         let now = now_micros();
-        let mut ids = Vec::new();
+        let mut asks = Vec::new();
         for (id, lease) in self.leases.iter_mut() {
-            if lease.acked_index < cutoff
-                && now.saturating_sub(lease.last_ack_asked) >= ACK_INDEX_ASK_INTERVAL_MICROS
-            {
+            if lease.acked_index >= cutoff {
+                continue;
+            }
+            let red = redundant(*id, lease.acked_index);
+            let due = now.saturating_sub(lease.last_ack_asked) >= ACK_INDEX_ASK_INTERVAL_MICROS
+                || (lease.last_ack_ask_redundant && !red);
+            if due {
                 lease.last_ack_asked = now;
-                ids.push(*id);
+                lease.last_ack_ask_redundant = red;
+                asks.push((*id, red));
             }
         }
-        ids
+        asks
     }
 
     pub fn cleanup_expired_leases(&mut self) {
@@ -1164,6 +1184,7 @@ impl ReadOnly {
             duration: follower_duration,
             acked_index: self.read_lease_acked_index,
             last_ack_asked: 0,
+            last_ack_ask_redundant: false,
         };
         self.held_lease = Some(new_lease.clone());
         // One lease at a time: clear every pending ask once one is granted.
@@ -1191,6 +1212,7 @@ impl ReadOnly {
             duration: self.lease_config.duration_micros,
             acked_index: 0,
             last_ack_asked: 0,
+            last_ack_ask_redundant: false,
         });
         self.leader.self_lease_used = false;
     }
@@ -1481,6 +1503,7 @@ mod tests {
             duration: 60_000_000,
             acked_index: 100,
             last_ack_asked: 0,
+            last_ack_ask_redundant: false,
         });
         assert!(granted.is_some(), "grant should have been installed");
         assert_eq!(
@@ -1523,6 +1546,7 @@ mod tests {
             duration: 60_000_000,
             acked_index: 120,
             last_ack_asked: 0,
+            last_ack_ask_redundant: false,
         })
         .expect("grant should have been installed");
         assert_eq!(ro.read_lease_acked_index(), 300);
@@ -1548,6 +1572,7 @@ mod tests {
             duration: 60_000_000,
             acked_index: 500,
             last_ack_asked: 0,
+            last_ack_ask_redundant: false,
         })
         .expect("grant should have been installed");
         assert_eq!(ro.read_lease_acked_index(), 500);
