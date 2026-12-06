@@ -513,6 +513,52 @@ fn test_ask_ack_index_resp_incarnation() {
     );
 }
 
+/// An answer or credit can let commit advance only by lifting the clamp, the
+/// minimum acked index over the granted leases. One that raises nothing must
+/// not re-run `maybe_commit` (which, with the clamp binding, would also send the
+/// holder another ask); the one that lifts the minimum must commit.
+#[test]
+fn test_credit_reruns_commit_only_when_clamp_lifts() {
+    let mut nt = incarnation_group(false);
+    let (idx, _) = propose_holding_ack_from_2(&mut nt);
+    let acked = granted_acked(&nt, 2);
+    assert!(acked < idx);
+    let term = nt.peers[&1].term;
+    nt.peers.get_mut(&1).unwrap().read_messages();
+    // Past the per-holder ask interval, so a re-run `maybe_commit` would ask 2
+    // again.
+    std::thread::sleep(Duration::from_millis(10));
+
+    let mut m = new_message(2, 1, MessageType::MsgAskAckIndexResp, 0);
+    m.index = acked;
+    m.log_term = term;
+    let n1 = nt.peers.get_mut(&1).unwrap();
+    n1.step(m).unwrap();
+    let msgs = n1.read_messages();
+    assert!(
+        msgs.iter()
+            .all(|m| m.get_msg_type() != MessageType::MsgAskAckIndex),
+        "a credit that raised nothing re-ran maybe_commit: {:?}",
+        msgs
+    );
+    assert!(n1.raft_log.committed < idx);
+
+    let mut m = new_message(2, 1, MessageType::MsgAskAckIndexResp, 0);
+    m.index = idx;
+    m.log_term = term;
+    n1.step(m).unwrap();
+    assert_eq!(
+        n1.raft_log.committed, idx,
+        "the credit that lifts the clamp commits"
+    );
+    assert!(
+        n1.read_messages()
+            .iter()
+            .any(|m| m.get_msg_type() == MessageType::MsgAppend),
+        "the commit is broadcast"
+    );
+}
+
 /// A Term-0 switch credit counts only in the term the switch register answered
 /// in (`log_term`), compared modulo 2^32 as the switch carries it. The
 /// register's index rises only within a term, so a credit from another term's

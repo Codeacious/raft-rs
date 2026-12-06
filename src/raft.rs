@@ -1458,7 +1458,23 @@ impl<T: Storage> Raft<T> {
             self.read_only.read_lease_stats.times_credit_accepted += 1;
         }
 
-        if old_index == min_before && self.maybe_commit() {
+        // An answer or credit can let commit advance only by lifting the
+        // clamp, the minimum acked index over the granted leases: re-run
+        // `maybe_commit` only if this holder sat at that minimum, rose, and the
+        // minimum rose with it (`u64::MAX` once no grant is left). Credit-all
+        // hands every holder behind a switch the same value on every reply, so
+        // most credits raise nothing; acks and the heartbeat tick
+        // (`maybe_commit_clamped`) still re-run `maybe_commit`, and its asks,
+        // while the clamp binds.
+        let raised = self
+            .read_only
+            .granted_lease(m.from)
+            .map_or(false, |rl| rl.acked_index > old_index);
+        if old_index == min_before
+            && raised
+            && self.read_only.leader.granted_leases.min_acked_index() > min_before
+            && self.maybe_commit()
+        {
             self.bcast_append();
         }
     }
